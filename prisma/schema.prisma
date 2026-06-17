@@ -1,0 +1,95 @@
+// Prisma schema for the Support Memory Reliability Layer
+// Provider: SQLite for local development simplicity
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Raw Events ───────────────────────────────────────────────
+// Append-only. Never mutated after insert.
+// Single source of truth for everything the system has seen.
+
+model RawEvent {
+  id               String   @id            // event_id from source data
+  idempotencyKey   String
+  bodyHash         String                  // sha256(text + payload) for duplicate detection
+  occurredAt       DateTime
+  source           String                  // crm | contract | chat | email | agent_note | system
+  actor            String
+  entityType       String                  // account | contact | ticket | policy
+  entityId         String
+  relatedEntityIds String                  // JSON-encoded string[] (SQLite has no array type)
+  reliability      String                  // high | medium | low
+  text             String
+  payload          String                  // JSON-encoded object
+  ingestedAt       DateTime @default(now())
+
+  facts            DerivedFact[] @relation("FactSourceEvents")
+
+  @@index([entityId])
+  @@index([idempotencyKey])
+}
+
+// ─── Derived Facts ────────────────────────────────────────────
+// One row per (entity, attribute) claim.
+// Multiple facts can exist for the same attribute — they are linked
+// via contradictedBy to form a resolution chain.
+
+model DerivedFact {
+  id               String   @id @default(cuid())
+  entityType       String
+  entityId         String
+  attribute        String                  // e.g. "plan", "contact_preference", "affected_seats"
+  value            String                  // JSON-encoded — preserves type flexibility
+  reliability      String                  // high | medium | low (inherited from source event)
+  validFrom        DateTime                // occurredAt of the source event
+  status           String                  // active | contradicted | stale | ambiguous | flagged
+  confidence       String                  // high | medium | low (computed during resolution)
+  sourceEventIds   String                  // JSON-encoded string[] of RawEvent IDs
+  createdAt        DateTime @default(now())
+
+  // Which fact (if any) made this one outdated or wrong
+  contradictedById String?
+  contradictedBy   DerivedFact?  @relation("Contradiction", fields: [contradictedById], references: [id])
+  contradicts      DerivedFact[] @relation("Contradiction")
+
+  sourceEvents     RawEvent[] @relation("FactSourceEvents")
+
+  @@index([entityId, attribute])
+  @@index([status])
+}
+
+// ─── Idempotency Log ─────────────────────────────────────────
+// One row per unique idempotency key.
+// Tracks whether a key was a safe retry or a body-hash conflict.
+
+model IdempotencyLog {
+  key           String   @id
+  firstEventId  String
+  bodyHash      String
+  resolvedAt    DateTime @default(now())
+  conflictFlag  Boolean  @default(false)
+  conflictNote  String?                   // human-readable reason if conflictFlag is true
+}
+
+// ─── Ambiguity Flags ─────────────────────────────────────────
+// Raised whenever the system detects something a human must review:
+// - identity overlaps (Mona Salem vs M. Salem)
+// - shared phone numbers across accounts
+// - idempotency body conflicts
+// - possible duplicate contacts
+
+model AmbiguityFlag {
+  id             String   @id @default(cuid())
+  flagType       String                   // identity_overlap | shared_phone_cross_account | idempotency_conflict | possible_duplicate
+  entityIds      String                   // JSON-encoded string[] of affected entity IDs
+  sourceEventIds String                   // JSON-encoded string[] of evidence event IDs
+  note           String                   // plain-English description for the reviewer
+  status         String   @default("open") // open | resolved | dismissed
+  createdAt      DateTime @default(now())
+}
